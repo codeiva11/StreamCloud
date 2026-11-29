@@ -735,7 +735,7 @@ class HomeFragment : BaseFragment<FragmentHomeBinding>(
                 activity?.showAccountSelectLinear()
             }
 
-            homeMasterAdapter = HomeParentItemAdapterPreview(
+            val homeMasterAdapter = HomeParentItemAdapterPreview(
                 homeViewModel, accountViewModel,
                 onHeroChanged = ::updateHomeBackdrop
             )
