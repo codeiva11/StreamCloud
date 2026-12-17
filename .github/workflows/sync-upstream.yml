@@ -113,7 +113,31 @@ jobs:
       - name: Restore StreamCloud customizations
         if: steps.check.outputs.behind != '0' && steps.check.outputs.behind != 'unknown' && steps.sync.outcome == 'success'
         run: |
-          cp /tmp/custom-backup/build.gradle.kts app/build.gradle.kts 2>/dev/null || true
+          # app/build.gradle.kts: do NOT restore the backup wholesale — that
+          # drops upstream dependency additions (broke the build 2026-12-17:
+          # libass implementation lost while LibassSubtitleSupport.kt arrived).
+          # The only customization is the DEFAULT_EXTENSION_REPO_URL
+          # buildConfigField; insert just that block into the cherry-picked
+          # file if it is missing, keeping upstream's changes.
+          python3 <<'PYEOF'
+          path = 'app/build.gradle.kts'
+          text = open(path, encoding='utf-8').read()
+          if 'DEFAULT_EXTENSION_REPO_URL' not in text:
+              block = (
+                  '        buildConfigField(\n'
+                  '            "String",\n'
+                  '            "DEFAULT_EXTENSION_REPO_URL",\n'
+                  '            "\\\"" + (System.getenv("DEFAULT_EXTENSION_REPO_URL") ?: (localProperties["default.extension.repo.url"] ?: "")) + "\\\""\n'
+                  '        )\n'
+              )
+              anchor = '        testInstrumentationRunner ='
+              assert anchor in text, 'anchor not found in app/build.gradle.kts'
+              text = text.replace(anchor, block + anchor, 1)
+              open(path, 'w', encoding='utf-8').write(text)
+              print('DEFAULT_EXTENSION_REPO_URL block inserted')
+          else:
+              print('DEFAULT_EXTENSION_REPO_URL already present')
+          PYEOF
           cp /tmp/custom-backup/GithubReleases.kt app/src/main/java/com/lagradost/cloudstream3/ui/settings/GithubReleases.kt 2>/dev/null || true
           cp /tmp/custom-backup/ApkUpdater.kt app/src/main/java/com/lagradost/cloudstream3/ui/settings/ApkUpdater.kt 2>/dev/null || true
           cp /tmp/custom-backup/GithubViewModel.kt shared/src/commonMain/kotlin/com/lagradost/cloudstream4/viewmodels/GithubViewModel.kt 2>/dev/null || true
