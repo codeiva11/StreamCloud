@@ -70,6 +70,9 @@ jobs:
         if: steps.check.outputs.behind != '0' && steps.check.outputs.behind != 'unknown'
         run: |
           mkdir -p /tmp/custom-backup
+          # Pre-sync HEAD: the "ours" side of the 3-way merge in the
+          # restore step (git show of this commit, not the flat backups).
+          git rev-parse HEAD > /tmp/pre-sync-head
           # Custom features that must be preserved
           cp app/build.gradle.kts /tmp/custom-backup/build.gradle.kts 2>/dev/null || true
           cp app/src/main/java/com/lagradost/cloudstream3/ui/settings/GithubReleases.kt /tmp/custom-backup/GithubReleases.kt 2>/dev/null || true
@@ -91,8 +94,12 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           BASE="${{ steps.check.outputs.base }}"
-          # -X ours: on any conflicting hunk keep StreamCloud's version, so
-          # customizations always win; clean upstream hunks are applied.
+          # -X ours: on any conflicting hunk keep StreamCloud's version so
+          # the cherry-pick itself never blocks the sync; clean upstream
+          # hunks are applied. This alone would silently drop conflicting
+          # upstream hunks in customized files, so the restore step redoes
+          # every customized file as a true 3-way merge against pure
+          # upstream and fails the run on a real conflict (see there).
           # Commits whose changes are already present become empty after
           # -X ours resolution -> skip them. Anything else failing is a real
           # problem: abort and turn the run red (no `|| true` here).
@@ -138,10 +145,6 @@ jobs:
           else:
               print('DEFAULT_EXTENSION_REPO_URL already present')
           PYEOF
-          cp /tmp/custom-backup/GithubReleases.kt app/src/main/java/com/lagradost/cloudstream3/ui/settings/GithubReleases.kt 2>/dev/null || true
-          cp /tmp/custom-backup/ApkUpdater.kt app/src/main/java/com/lagradost/cloudstream3/ui/settings/ApkUpdater.kt 2>/dev/null || true
-          cp /tmp/custom-backup/GithubViewModel.kt shared/src/commonMain/kotlin/com/lagradost/cloudstream4/viewmodels/GithubViewModel.kt 2>/dev/null || true
-          cp /tmp/custom-backup/MainActivityScreen.kt app/src/main/java/com/lagradost/cloudstream3/MainActivityScreen.kt 2>/dev/null || true
           # strings.xml: do NOT restore the backup wholesale — that drops
           # upstream's new strings (broke the build 2026-11-22: 4 download
           # toast strings missing while DownloadManager.kt referenced them).
@@ -182,10 +185,141 @@ jobs:
           open(merged_path, 'w', encoding='utf-8').write('\n'.join(out) + '\n')
           print('strings.xml merged, custom entries applied: ' + ', '.join(sorted(custom)))
           PYEOF
-          cp /tmp/custom-backup/RepositoryManager.kt app/src/main/java/com/lagradost/cloudstream3/plugins/RepositoryManager.kt 2>/dev/null || true
-          cp /tmp/custom-backup/MainActivity.kt app/src/main/java/com/lagradost/cloudstream3/MainActivity.kt 2>/dev/null || true
-          cp /tmp/custom-backup/DataStoreHelper.kt app/src/main/java/com/lagradost/cloudstream3/utils/DataStoreHelper.kt 2>/dev/null || true
-          cp /tmp/custom-backup/PluginsViewModel.kt app/src/main/java/com/lagradost/cloudstream3/ui/settings/extensions/PluginsViewModel.kt 2>/dev/null || true
+          # Customized Kotlin/theme/layout files: do NOT restore backups
+          # wholesale — that silently dropped upstream changes inside them
+          # (MainActivity #3374, DataStoreHelper #3404, RepositoryManager
+          # #3258 were all lost that way). 3-way merge instead, and fail
+          # the sync loudly on a true conflict so nothing is pushed.
+          python3 - "${{ steps.check.outputs.base }}" <<'PYEOF'
+          import os, subprocess, sys, tempfile
+
+          # 3-way merge every file where StreamCloud differs from upstream at the
+          # last sync BASE, instead of restoring the backup wholesale (which silently
+          # dropped upstream changes inside those files: MainActivity #3374,
+          # DataStoreHelper #3404 and RepositoryManager #3258 were all lost that way).
+          #   ours   = StreamCloud file before this sync (pre-sync HEAD)
+          #   base   = upstream file at the last sync marker
+          #   theirs = pure upstream file at upstream/master (NOT the cherry-picked
+          #            result: cherry-pick runs with -X ours, which may already have
+          #            suppressed a conflicting upstream hunk before we ever see it)
+          # A clean upstream change is applied and customizations are preserved.
+          # A true conflict fails the sync loudly (red run, nothing pushed) instead
+          # of silently dropping either side.
+          BASE = sys.argv[1]
+          PRE = open('/tmp/pre-sync-head', encoding='utf-8').read().strip()
+          # Handled by their own steps / fork-owned, never merged here:
+          # build.gradle.kts and strings.xml have dedicated merges above,
+          # prerelease.yml is restored wholesale below, the other workflows are
+          # removed below, and the marker is rewritten by the commit step.
+          EXCLUDED = {
+              'app/build.gradle.kts',
+              'app/src/main/res/values/strings.xml',
+              '.github/last-upstream-sync',
+          }
+          def blob(ref, path):
+              r = subprocess.run(['git', 'show', ref + ':' + path], capture_output=True)
+              return r.stdout if r.returncode == 0 else None
+          def write(path, data):
+              if data is None:
+                  if os.path.exists(path):
+                      os.remove(path)
+                  return
+              parent = os.path.dirname(path)
+              if parent:
+                  os.makedirs(parent, exist_ok=True)
+              with open(path, 'wb') as f:
+                  f.write(data)
+          candidates = subprocess.check_output(
+              ['git', 'diff', '--name-only', '-z', BASE, PRE]).decode().split('\0')
+          failures = []
+          merged = []
+          for path in [p for p in candidates if p]:
+              if path in EXCLUDED or path.startswith('.github/workflows/'):
+                  continue
+              base = blob(BASE, path)
+              ours = blob(PRE, path)
+              theirs = blob('upstream/master', path)
+              if theirs == base:
+                  write(path, ours)  # upstream did not touch it: keep customization
+                  continue
+              if ours is None:
+                  failures.append(path + ': deleted in StreamCloud but changed upstream')
+                  continue
+              if theirs is None:
+                  failures.append(path + ': customized in StreamCloud but deleted upstream')
+                  continue
+              if base is None:
+                  if theirs != ours:
+                      failures.append(path + ': added independently in StreamCloud and upstream')
+                  else:
+                      write(path, ours)
+                  continue
+              if b'\x00' in base or b'\x00' in ours or b'\x00' in theirs:
+                  failures.append(path + ': binary file changed on both sides')
+                  continue
+              with tempfile.TemporaryDirectory() as td:
+                  paths = {}
+                  for name, data in [('ours', ours), ('base', base), ('theirs', theirs)]:
+                      paths[name] = os.path.join(td, name)
+                      with open(paths[name], 'wb') as f:
+                          f.write(data)
+                  r = subprocess.run(
+                      ['git', 'merge-file', '-L', 'StreamCloud', '-L', 'upstream-base',
+                       '-L', 'upstream', paths['ours'], paths['base'], paths['theirs']],
+                      capture_output=True)
+                  result = open(paths['ours'], 'rb').read()
+              if r.returncode == 0:
+                  write(path, result)
+                  merged.append(path)
+              elif r.returncode > 0:
+                  failures.append(path + ': %d conflicting hunk(s)\n' % r.returncode
+                                  + result.decode('utf-8', 'replace'))
+              else:
+                  failures.append(path + ': git merge-file failed: '
+                                  + r.stderr.decode('utf-8', 'replace'))
+          if failures:
+              print('::error::Upstream changes conflict with StreamCloud customizations; '
+                    'sync aborted, nothing pushed. Resolve manually, then re-run sync.')
+              for failure in failures:
+                  print(failure)
+              sys.exit(1)
+          print('3-way merged upstream changes into customized files: '
+                + (', '.join(merged) if merged else '(none needed)'))
+          # Customization markers: if a merge (or a future edit of this workflow)
+          # ever drops a StreamCloud feature, fail here instead of shipping it.
+          MARKERS = {
+              'app/src/main/java/com/lagradost/cloudstream3/ui/settings/GithubReleases.kt':
+                  ['APK_USERNAME = "codeiva11"', 'APK_REPOSITORY = "StreamCloud"'],
+              'app/src/main/java/com/lagradost/cloudstream3/ui/settings/ApkUpdater.kt':
+                  ['downloadSilently'],
+              'shared/src/commonMain/kotlin/com/lagradost/cloudstream4/viewmodels/GithubViewModel.kt':
+                  ['RecheckForUpdate', 'downloadSilently'],
+              'app/src/main/java/com/lagradost/cloudstream3/MainActivityScreen.kt':
+                  ['GithubUpdateDialogState.InstallProgress'],
+              'app/src/main/java/com/lagradost/cloudstream3/plugins/RepositoryManager.kt':
+                  ['Iva4u Repo(Hindi)', 'DEFAULT_EXTENSION_REPO_URL'],
+              'app/src/main/java/com/lagradost/cloudstream3/MainActivity.kt':
+                  ['RecheckForUpdate', 'HomeBackdropBlur', 'glassblue_default_reverted'],
+              'app/src/main/java/com/lagradost/cloudstream3/utils/DataStoreHelper.kt':
+                  ['?: "MoviesDrive"'],
+              'app/src/main/java/com/lagradost/cloudstream3/ui/settings/extensions/PluginsViewModel.kt':
+                  ['StreamCloud: auto-select MoviesDrive'],
+          }
+          missing = []
+          for path, markers in MARKERS.items():
+              text = open(path, encoding='utf-8').read() if os.path.exists(path) else ''
+              for marker in markers:
+                  if marker not in text:
+                      missing.append(path + ' is missing marker: ' + marker)
+          if missing:
+              print('::error::StreamCloud customization marker vanished after merge; '
+                    'sync aborted, nothing pushed.')
+              for item in missing:
+                  print(item)
+              sys.exit(1)
+          print('All StreamCloud customization markers present')
+          PYEOF
+          # prerelease.yml is fork-owned: wholesale restore is correct.
           cp /tmp/custom-backup/prerelease.yml .github/workflows/prerelease.yml 2>/dev/null || true
           # Remove any unwanted workflows that came from upstream
           ls .github/workflows/ | grep -v "prerelease.yml" | grep -v "sync-upstream.yml" | xargs -I {} rm -f ".github/workflows/{}" 2>/dev/null || true
