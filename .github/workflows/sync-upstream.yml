@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   sync:
@@ -50,6 +51,7 @@ jobs:
           echo "Upstream is $BEHIND commit(s) ahead of last sync (upstream HEAD: $UPSTREAM_HEAD)"
 
       - name: Record upstream baseline (first run)
+        id: baseline
         if: steps.check.outputs.behind == 'unknown'
         run: |
           git config user.name "github-actions[bot]"
@@ -57,7 +59,12 @@ jobs:
           echo "${{ steps.check.outputs.upstream_head }}" > .github/last-upstream-sync
           git add .github/last-upstream-sync
           git commit -m "chore(sync): record upstream baseline for auto-sync" || echo "Nothing to commit"
-          git push origin main || echo "Push failed or nothing to push"
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            git push origin main
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Backup StreamCloud customizations
         if: steps.check.outputs.behind != '0' && steps.check.outputs.behind != 'unknown'
@@ -161,10 +168,26 @@ jobs:
           echo "Customizations restored, unwanted workflows removed"
 
       - name: Commit and push
+        id: push
         if: steps.check.outputs.behind != '0' && steps.check.outputs.behind != 'unknown' && steps.sync.outcome == 'success'
         run: |
           # Advance the baseline marker so next run only picks up newer commits
           echo "${{ steps.check.outputs.upstream_head }}" > .github/last-upstream-sync
           git add -A
           git commit -m "Sync upstream: preserve StreamCloud customizations" || echo "Nothing new to commit"
-          git push origin main || echo "Push failed or nothing to push"
+          if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/main)" ]; then
+            git push origin main
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Pushes made with GITHUB_TOKEN never trigger other workflows, so the
+      # push above cannot start the Pre-release build by itself. Dispatching
+      # a workflow is the documented exception to that rule, so dispatch it
+      # explicitly whenever a sync commit was actually pushed.
+      - name: Trigger Pre-release build
+        if: steps.push.outputs.pushed == 'true' || steps.baseline.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run prerelease.yml --repo "${{ github.repository }}" --ref main
