@@ -231,6 +231,28 @@ jobs:
                   f.write(data)
           candidates = subprocess.check_output(
               ['git', 'diff', '--name-only', '-z', BASE, PRE]).decode().split('\0')
+          # Upstream renames: a customized file renamed upstream (e.g.
+          # ColorPreference.kt -> Theme.android.kt, 2027-01-01) looks like a
+          # deletion at the old path and used to abort the whole sync. Map
+          # old -> new so the 3-way merge runs against the renamed upstream
+          # file and lands at the new path, customization intact.
+          renames = {}
+          ns = subprocess.check_output(
+              ['git', 'diff', '--name-status', '-M', '-z', BASE,
+               'upstream/master']).decode().split('\0')
+          i = 0
+          while i < len(ns):
+              status = ns[i]
+              i += 1
+              if not status:
+                  continue
+              if status[0] in 'RC':
+                  old, new = ns[i], ns[i + 1]
+                  i += 2
+                  if status[0] == 'R':
+                      renames[old] = new
+              else:
+                  i += 1
           failures = []
           merged = []
           for path in [p for p in candidates if p]:
@@ -238,9 +260,14 @@ jobs:
                   continue
               base = blob(BASE, path)
               ours = blob(PRE, path)
-              theirs = blob('upstream/master', path)
+              dest = renames.get(path, path)
+              theirs = blob('upstream/master', dest)
               if theirs == base:
-                  write(path, ours)  # upstream did not touch it: keep customization
+                  # upstream did not touch it (or only renamed it): keep the
+                  # customization, at the new path if it was renamed
+                  write(dest, ours)
+                  if dest != path and os.path.exists(path):
+                      os.remove(path)
                   continue
               if ours is None:
                   failures.append(path + ': deleted in StreamCloud but changed upstream')
@@ -269,8 +296,10 @@ jobs:
                       capture_output=True)
                   result = open(paths['ours'], 'rb').read()
               if r.returncode == 0:
-                  write(path, result)
-                  merged.append(path)
+                  write(dest, result)
+                  if dest != path and os.path.exists(path):
+                      os.remove(path)
+                  merged.append(path if dest == path else path + ' -> ' + dest)
               elif r.returncode > 0:
                   failures.append(path + ': %d conflicting hunk(s)\n' % r.returncode
                                   + result.decode('utf-8', 'replace'))
@@ -304,6 +333,8 @@ jobs:
                   ['?: "MoviesDrive"'],
               'app/src/main/java/com/lagradost/cloudstream3/ui/settings/extensions/PluginsViewModel.kt':
                   ['StreamCloud: auto-select MoviesDrive'],
+              'shared/src/androidMain/kotlin/com/lagradost/cloudstream4/theme/Theme.android.kt':
+                  ['"GlassBlue" -> CloudStreamThemeMode.GlassBlue'],
           }
           missing = []
           for path, markers in MARKERS.items():
